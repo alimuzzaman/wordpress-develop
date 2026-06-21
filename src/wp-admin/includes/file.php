@@ -1666,6 +1666,58 @@ function unzip_file( $file, $to ) {
 }
 
 /**
+ * Removes redundant current-directory segments from a ZIP archive entry path.
+ *
+ * Some archives store entry names with a leading `./` or embedded `/./`
+ * segments (for example `./style.css` or `theme/./style.css`). The Direct
+ * filesystem method relies on the operating system to resolve these segments,
+ * but remote filesystem methods such as FTP and SSH operate on the path
+ * literally. The redundant segments then cause directory creation and file
+ * copying to target the wrong location, so unzip_file() fails with a
+ * "Could not create directory." error on those hosts.
+ *
+ * Parent-directory (`..`) segments are intentionally left untouched; those are
+ * rejected separately by validate_file().
+ *
+ * This function should not be called directly.
+ *
+ * @since 7.1.0
+ * @access private
+ *
+ * @param string $name A ZIP archive entry path.
+ * @return string The entry path with current-directory segments removed.
+ */
+function _unzip_file_remove_dot_segments( $name ) {
+	// Fast path: bail when there is no current-directory segment to remove.
+	if ( '.' !== $name
+		&& ! str_starts_with( $name, './' )
+		&& ! str_contains( $name, '/./' )
+		&& ! str_ends_with( $name, '/.' )
+	) {
+		return $name;
+	}
+
+	// A trailing slash, or a trailing '/.' or bare '.', denotes a directory entry.
+	$is_directory = str_ends_with( $name, '/' ) || str_ends_with( $name, '/.' ) || '.' === $name;
+
+	$segments = array();
+	foreach ( explode( '/', $name ) as $segment ) {
+		if ( '.' !== $segment ) {
+			$segments[] = $segment;
+		}
+	}
+
+	$name = implode( '/', $segments );
+
+	// Preserve the trailing slash that marks a directory entry.
+	if ( $is_directory && '' !== $name && ! str_ends_with( $name, '/' ) ) {
+		$name .= '/';
+	}
+
+	return $name;
+}
+
+/**
  * Attempts to unzip an archive using the ZipArchive class.
  *
  * This function should not be called directly, use `unzip_file()` instead.
@@ -1703,6 +1755,13 @@ function _unzip_file_ziparchive( $file, $to, $needed_dirs = array() ) {
 		if ( ! $info ) {
 			$z->close();
 			return new WP_Error( 'stat_failed_ziparchive', __( 'Could not retrieve file from archive.' ) );
+		}
+
+		// Normalize the entry path so remote filesystem methods receive a clean path.
+		$info['name'] = _unzip_file_remove_dot_segments( $info['name'] );
+
+		if ( '' === $info['name'] ) { // Skip the archive root (for example a "./" entry).
+			continue;
 		}
 
 		if ( str_starts_with( $info['name'], '__MACOSX/' ) ) { // Skip the OS X-created __MACOSX directory.
@@ -1810,6 +1869,13 @@ function _unzip_file_ziparchive( $file, $to, $needed_dirs = array() ) {
 			return new WP_Error( 'stat_failed_ziparchive', __( 'Could not retrieve file from archive.' ) );
 		}
 
+		// Normalize the entry path so remote filesystem methods receive a clean path.
+		$info['name'] = _unzip_file_remove_dot_segments( $info['name'] );
+
+		if ( '' === $info['name'] ) { // Skip the archive root (for example a "./" entry).
+			continue;
+		}
+
 		if ( str_ends_with( $info['name'], '/' ) ) { // Directory.
 			continue;
 		}
@@ -1901,6 +1967,13 @@ function _unzip_file_pclzip( $file, $to, $needed_dirs = array() ) {
 
 	// Determine any children directories needed (From within the archive).
 	foreach ( $archive_files as $archive_file ) {
+		// Normalize the entry path so remote filesystem methods receive a clean path.
+		$archive_file['filename'] = _unzip_file_remove_dot_segments( $archive_file['filename'] );
+
+		if ( '' === $archive_file['filename'] ) { // Skip the archive root (for example a "./" entry).
+			continue;
+		}
+
 		if ( str_starts_with( $archive_file['filename'], '__MACOSX/' ) ) { // Skip the OS X-created __MACOSX directory.
 			continue;
 		}
@@ -1912,7 +1985,17 @@ function _unzip_file_pclzip( $file, $to, $needed_dirs = array() ) {
 
 		$uncompressed_size += $archive_file['size'];
 
-		$needed_dirs[] = $to . untrailingslashit( $archive_file['folder'] ? $archive_file['filename'] : dirname( $archive_file['filename'] ) );
+		if ( $archive_file['folder'] ) {
+			// Directory.
+			$needed_dirs[] = $to . untrailingslashit( $archive_file['filename'] );
+		} else {
+			$dirname = dirname( $archive_file['filename'] );
+
+			// Path to a file, unless it sits at the archive root.
+			if ( '.' !== $dirname ) {
+				$needed_dirs[] = $to . untrailingslashit( $dirname );
+			}
+		}
 	}
 
 	// Enough space to unzip the file and copy its contents, with a 10% buffer.
@@ -1978,6 +2061,13 @@ function _unzip_file_pclzip( $file, $to, $needed_dirs = array() ) {
 	// Extract the files from the zip.
 	foreach ( $archive_files as $archive_file ) {
 		if ( $archive_file['folder'] ) {
+			continue;
+		}
+
+		// Normalize the entry path so remote filesystem methods receive a clean path.
+		$archive_file['filename'] = _unzip_file_remove_dot_segments( $archive_file['filename'] );
+
+		if ( '' === $archive_file['filename'] ) { // Skip the archive root (for example a "./" entry).
 			continue;
 		}
 
